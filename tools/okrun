@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Run okc on an exact snapshot of a kernel from a remote dev box, then push the results back.
+
+Set OKRUN_REMOTE (ssh host) and OKRUN_REMOTE_ROOT (the kernels checkout there).
+
+    okrun check muse_bf16_proj              # the remote's muse_bf16_proj/submission.py
+    okrun check muse_bf16_proj draft.py     # another file in that problem's directory
+    okrun submit muse_bf16_proj             # a scored run; spends an attempt
+    okrun sync                              # finish interrupted runs, rebuild the index, push
+
+Each distinct kernel gets a directory named after its content hash, on both machines:
+
+    okc_runs/index.tsv                      # one row per job, newest first
+    okc_runs/leaderboard/<problem>.json     # boards as of the last push, plus overall.json
+    okc_runs/<problem>/<sha12>/
+        submission.py                       # the exact bytes submitted, read-only
+        meta.<job>.json                     # job, remote commit, dirty flag, source, score
+        output.<job>.txt                    # okc's progress and result table
+        result.<job>.json                   # full status JSON
+        profiles/submission.<job>.{txt,json,log}
+"""
+import argparse
+import csv
+import datetime
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REMOTE = os.environ.get("OKRUN_REMOTE", "devbox")
+REMOTE_ROOT = os.environ.get("OKRUN_REMOTE_ROOT", "muse")
+RUNS = Path(__file__).resolve().parent / "okc_runs"
+FINISHED = {"done", "failed", "rejected", "duplicate"}
+COLUMNS = ["submitted_utc", "problem", "mode", "status", "passed", "speedup", "score_us", "job",
+           "duplicate_of", "sha12", "git", "dirty", "source", "dir"]
+
+
+def capture(*cmd):
+    done = subprocess.run(cmd, text=True, capture_output=True)
+    if done.returncode:
+        sys.exit(f"{shlex.join(cmd)} failed:\n{done.stdout}{done.stderr}")
+    return done.stdout
+
+
+def status_json(job):
+    return json.loads(capture("okc", "status", job, "--json"))
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def snapshot(problem, filename):
+    """Copy the file from the remote into its content-addressed directory; return (dir, source facts)."""
+    source = f"{problem}/{filename}"
+    RUNS.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=RUNS, prefix=".tmp") as tmp:
+        copy = Path(tmp) / "submission.py"
+        capture("rsync", "-t", f"{REMOTE}:{REMOTE_ROOT}/{source}", str(copy))
+        # plain commands only: the remote login shell may not be POSIX.
+        q = shlex.quote
+        lines = capture("ssh", REMOTE, f"git -C {q(REMOTE_ROOT)} rev-parse HEAD; "
+                        f"git -C {q(REMOTE_ROOT)} status --porcelain -- {q(source)}").splitlines()
+        sha = hashlib.sha256(copy.read_bytes()).hexdigest()
+        run_dir = RUNS / problem / sha[:12]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        kept = run_dir / "submission.py"
+        if not kept.exists():
+            copy.chmod(0o444)
+            os.replace(copy, kept)
+    return run_dir, {"source": source, "sha256": sha, "git": lines[0], "dirty": len(lines) > 1}
+
+
+def follow(job, output):
+    """Stream okc's progress to the terminal and the output file until the job ends."""
+    proc = subprocess.Popen(["okc", "status", job, "--wait"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with output.open("a") as out:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            out.write(line)
+            out.flush()
+    proc.wait()
+
+
+def save_result(run_dir, job, data):
+    """Write the job's result and gather its profile files.
+
+    okc writes profiles beside the file the job was submitted from and puts those paths in the
+    status JSON. A duplicate's original may predate this snapshot, so copy from wherever they are.
+    """
+    write_json(run_dir / f"result.{job}.json", data)
+    profile = data.get("profile") or {}
+    written = {"txt": profile.get("text"), "json": profile.get("json"),
+               "log": (data.get("output") or {}).get("log")}
+    for suffix, source in written.items():
+        target = run_dir / "profiles" / f"submission.{job}.{suffix}"
+        if source and Path(source).exists() and Path(source) != target:
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, target)
+
+
+def finish(meta_path):
+    """Wait for a run to end and record its results. A duplicate takes the original's results."""
+    meta = json.loads(meta_path.read_text())
+    run_dir, job = meta_path.parent, meta["job"]
+    output = run_dir / f"output.{job}.txt"
+    follow(job, output)
+    data = status_json(job)
+    meta["status"] = data["status"]
+    meta["content_hash"] = data.get("content_hash")
+    if data["status"] not in FINISHED:
+        write_json(meta_path, meta)
+        return
+    original = data.get("duplicate_of")
+    if original:
+        meta["duplicate_of"] = original
+        follow(original, output)
+        data = status_json(original)
+        job = original
+    save_result(run_dir, job, data)
+    result = data.get("result") or {}
+    meta.update({key: result.get(key) for key in ("passed", "speedup", "speedup_ci", "score_us")})
+    meta["result_status"] = result.get("status") or data["status"]
+    meta["result_job"] = job
+    write_json(meta_path, meta)
+
+
+def all_metas():
+    return list(RUNS.glob("*/*/meta.*.json"))
+
+
+def write_index():
+    rows = []
+    for path in all_metas():
+        meta = json.loads(path.read_text())
+        rows.append({
+            **meta,
+            "submitted_utc": datetime.datetime.fromtimestamp(
+                meta["submitted_at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "speedup": f"{meta['speedup']:.3f}" if meta.get("speedup") else "",
+            "score_us": f"{meta['score_us']:.1f}" if meta.get("score_us") else "",
+            "sha12": meta["sha256"][:12],
+            "git": meta["git"][:7],
+            "dir": str(path.parent.relative_to(RUNS)),
+        })
+    rows.sort(key=lambda row: row["submitted_at"], reverse=True)
+    temp = RUNS / f".index.{os.getpid()}.tsv"
+    with temp.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, COLUMNS, delimiter="\t", extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp, RUNS / "index.tsv")
+
+
+def okc_json(*args):
+    """Run an okc command for JSON, or return None if it fails."""
+    done = subprocess.run(["okc", *args, "--json"], text=True, capture_output=True)
+    if done.returncode:
+        print(f"warning: okc {' '.join(args)} failed: {done.stderr.strip()}", file=sys.stderr)
+        return None
+    return json.loads(done.stdout)
+
+
+def write_leaderboards():
+    """Save the overall board and each problem's. A failed fetch keeps the previous copy."""
+    problems = okc_json("problems") or []
+    if isinstance(problems, dict):
+        problems = problems.get("problems", [])
+    boards = RUNS / "leaderboard"
+    boards.mkdir(parents=True, exist_ok=True)
+    fetched = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for name, args in [("overall", []), *((p["name"], [p["name"]]) for p in problems)]:
+        board = okc_json("leaderboard", *args)
+        if board is not None:
+            temp = boards / f".{name}.{os.getpid()}.json"
+            write_json(temp, {"fetched_utc": fetched, "board": board})
+            os.replace(temp, boards / f"{name}.json")
+
+
+def push():
+    write_index()
+    write_leaderboards()
+    done = subprocess.run(["rsync", "-a", "--exclude=.*", f"{RUNS}/", f"{REMOTE}:{REMOTE_ROOT}/okc_runs/"])
+    if done.returncode:
+        sys.exit("push to the remote failed; results are kept locally, retry with: okrun sync")
+    print(f"synced to {REMOTE}:{REMOTE_ROOT}/okc_runs/")
+
+
+def run(mode, problem, filename):
+    run_dir, facts = snapshot(problem, filename)
+    print(f"{facts['source']} sha {facts['sha256'][:12]} at {facts['git'][:7]}"
+          f"{' (uncommitted changes)' if facts['dirty'] else ''}")
+    started = json.loads(capture("okc", mode, problem, str(run_dir / "submission.py"), "--no-wait", "--json"))
+    job = started.get("job_id") or started["id"]
+    meta_path = run_dir / f"meta.{job}.json"
+    write_json(meta_path, {"job": job, "problem": problem, "mode": mode, "status": "submitted",
+                           "submitted_at": datetime.datetime.now().timestamp(), **facts})
+    finish(meta_path)
+    push()
+    print(f"okc_runs/{run_dir.relative_to(RUNS)}")
+
+
+def sync():
+    for path in all_metas():
+        if json.loads(path.read_text()).get("result_job") is None:
+            finish(path)
+    push()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for mode in ("check", "submit"):
+        command = commands.add_parser(mode)
+        command.add_argument("problem")
+        command.add_argument("file", nargs="?", default="submission.py")
+    commands.add_parser("sync")
+    args = parser.parse_args()
+    if args.command == "sync":
+        sync()
+    else:
+        run(args.command, args.problem, args.file)
+
+
+if __name__ == "__main__":
+    main()
